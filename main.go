@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"log"
 	"math/big"
 	"net/http"
+	"os"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 )
 
 var db *pgxpool.Pool
@@ -19,6 +22,29 @@ type CreateLinkRequest struct {
 }
 
 func main() {
+	if err := godotenv.Load(); err != nil {
+		log.Println("no .env file loaded:", err)
+	}
+
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		log.Fatal("DATABASE_URL is not set")
+	}
+
+	ctx := context.Background()
+
+	var err error
+	db, err = pgxpool.New(ctx, dsn) // = and not :=, so the global db is set
+	if err != nil {
+		log.Fatalf("create pool: %v", err)
+	}
+	defer db.Close()
+
+	if err := db.Ping(ctx); err != nil {
+		log.Fatalf("cannot reach database: %v", err)
+	}
+
+	log.Println("connected to postgres")
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /links", postLinkHandler)
 	mux.HandleFunc("GET /links/{code}", getLinkHandler)
@@ -72,6 +98,17 @@ func postLinkHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to create link", http.StatusInternalServerError)
 		return
 	}
+
+	_, err = db.Exec(r.Context(),
+		"INSERT INTO links (code, long_url) VALUES ($1, $2)",
+		code, req.URL,
+	)
+	if err != nil {
+		log.Printf("insert link: %v", err)
+		http.Error(w, "failed to save link", http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Location", code)
 	w.WriteHeader(http.StatusCreated)
@@ -113,17 +150,7 @@ func redirectHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code, err := insertLink(req.URL, req.CustomAlias)
-	if err != nil {
-		http.Error(w, "failed to create link", http.StatusInternalServerError)
-		return
-	}
 	w.Header().Set("Content-Type", "application/json") // body will be JSON
-	w.Header().Set("Location", "/api/v1/links/"+code)  // where the new link can be fetched
-	w.WriteHeader(http.StatusCreated)                  // 201: something was created
-	json.NewEncoder(w).Encode(map[string]string{       // tell the client what was made
-		"code":      code,
-		"short_url": "http://" + r.Host + "/" + code,
-		"long_url":  req.URL,
-	})
+	w.Header().Set("Location", req.URL)                // redirect
+	w.WriteHeader(http.StatusFound)                    // 302 Found
 }
