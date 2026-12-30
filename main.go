@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"log"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
@@ -79,6 +82,48 @@ func insertLink(url string, customAlias string) (string, error) {
 	return shortCode, nil
 }
 
+func normalizeURL(raw string) (longURL string, normalized string, err error) {
+	longURL = strings.TrimSpace(raw)
+
+	// Add https:// if there is no scheme. This must happen before parsing.
+	// A "://" that comes after a / ? or # is part of the path, not the scheme.
+	scheme, _, found := strings.Cut(longURL, "://")
+	if !found || strings.ContainsAny(scheme, "/?#") {
+		longURL = "https://" + longURL
+	}
+
+	u, err := url.Parse(longURL)
+	if err != nil {
+		return "", "", err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", "", errors.New("not a valid http or https link")
+	}
+
+	// Leaving out u.Scheme and u.Fragment is what makes http/https
+	// and anything after # not matter.
+	host := strings.TrimPrefix(strings.ToLower(u.Host), "www.")
+	path := strings.TrimSuffix(u.EscapedPath(), "/")
+
+	normalized = host + path
+	if u.RawQuery != "" {
+		normalized += "?" + u.RawQuery
+	}
+	return longURL, normalized, nil
+}
+
+func checkLinkExists(normalized string) (bool, error) {
+	var exists bool
+	err := db.QueryRow(context.Background(),
+		"SELECT EXISTS(SELECT 1 FROM links WHERE normalized_url = $1)",
+		normalized,
+	).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 func postLinkHandler(w http.ResponseWriter, r *http.Request) {
 	// Handle the request here
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // limit the body to 1 MB
@@ -93,15 +138,32 @@ func postLinkHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "url is required", http.StatusBadRequest)
 		return
 	}
-	code, err := insertLink(req.URL, req.CustomAlias)
+
+	longURL, normalized, err := normalizeURL(req.URL)
+	if err != nil {
+		http.Error(w, "url is not valid", http.StatusBadRequest)
+		return
+	}
+
+	exists, err := checkLinkExists(normalized)
+	if err != nil {
+		http.Error(w, "failed to check link", http.StatusInternalServerError)
+		return
+	}
+	if exists {
+		http.Error(w, "link already exists", http.StatusConflict)
+		return
+	}
+
+	code, err := insertLink(longURL, req.CustomAlias)
 	if err != nil {
 		http.Error(w, "failed to create link", http.StatusInternalServerError)
 		return
 	}
 
 	_, err = db.Exec(r.Context(),
-		"INSERT INTO links (code, long_url) VALUES ($1, $2)",
-		code, req.URL,
+		"INSERT INTO links (code, long_url, normalized_url) VALUES ($1, $2, $3)",
+		code, longURL, normalized,
 	)
 	if err != nil {
 		log.Printf("insert link: %v", err)
@@ -113,9 +175,10 @@ func postLinkHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Location", code)
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(map[string]string{
-		"code":      code,
-		"short_url": "http://" + r.Host + "/" + code,
-		"long_url":  req.URL,
+		"code":           code,
+		"short_url":      "http://" + r.Host + "/" + code,
+		"long_url":       longURL,
+		"normalized_url": normalized,
 	})
 
 }
