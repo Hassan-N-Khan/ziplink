@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 )
@@ -74,7 +75,7 @@ func generateShortCode(length int) (string, error) {
 	return string(b), nil
 }
 
-func insertLink(url string, customAlias string) (string, error) {
+func insertLink() (string, error) {
 	shortCode, err := generateShortCode(6)
 	if err != nil {
 		return "", err
@@ -155,7 +156,7 @@ func postLinkHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code, err := insertLink(longURL, req.CustomAlias)
+	code, err := insertLink()
 	if err != nil {
 		http.Error(w, "failed to create link", http.StatusInternalServerError)
 		return
@@ -201,19 +202,22 @@ func getLinkHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func redirectHandler(w http.ResponseWriter, r *http.Request) {
-	// Handle the request here
-	var req CreateLinkRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	code := r.PathValue("code")
+
+	var longURL string
+	err := db.QueryRow(r.Context(),
+		"SELECT long_url FROM links WHERE code = $1",
+		code,
+	).Scan(&longURL)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "link not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("find link: %v", err)
+		http.Error(w, "failed to look up link", http.StatusInternalServerError)
 		return
 	}
 
-	if req.URL == "" {
-		http.Error(w, "url is required", http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json") // body will be JSON
-	w.Header().Set("Location", req.URL)                // redirect
-	w.WriteHeader(http.StatusFound)                    // 302 Found
+	http.Redirect(w, r, longURL, http.StatusFound)
 }
